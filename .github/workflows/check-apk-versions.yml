@@ -1,4 +1,3 @@
-
 name: Check APK Versions
 
 on:
@@ -9,9 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: apk-versions-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -19,53 +23,109 @@ jobs:
 
       - name: Install Android build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y aapt
+          if ! command -v aapt >/dev/null 2>&1; then
+            sudo apt-get update -o Acquire::Retries=3
+            sudo apt-get install -y aapt
+          fi
 
       - name: Download APKs and extract versionCode
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p versions
 
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
           download_and_extract() {
-            NAME="$1"
-            URL="$2"
+            local NAME="$1"
+            local URL="$2"
+            local APK="$TMP_DIR/$NAME.apk"
+            local BADGING
+            local VERSION_CODE
 
             echo "Downloading $NAME..."
 
-            curl -fL --retry 3 "$URL" -o "/tmp/$NAME.apk"
+            if ! curl \
+              --fail \
+              --location \
+              --silent \
+              --show-error \
+              --connect-timeout 10 \
+              --max-time 90 \
+              --retry 2 \
+              --retry-delay 3 \
+              --retry-max-time 180 \
+              --retry-connrefused \
+              "$URL" \
+              -o "$APK"; then
 
-            VERSION_CODE=$(aapt dump badging "/tmp/$NAME.apk" \
-              | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" \
-              | head -n 1)
-
-            if [ -z "$VERSION_CODE" ]; then
-              echo "Failed to extract versionCode from $NAME"
-              exit 1
+              echo "::warning title=$NAME::Download failed. Keeping previous version."
+              return 0
             fi
 
-            echo "$VERSION_CODE" > "versions/$NAME.txt"
+            if ! BADGING=$(timeout 30s aapt dump badging "$APK" 2>&1); then
+              echo "::warning title=$NAME::Invalid APK or aapt failure."
+              return 0
+            fi
+
+            VERSION_CODE=$(sed -n \
+              "s/^package:.* versionCode='\([0-9][0-9]*\)'.*/\1/p" \
+              <<< "$BADGING")
+
+            if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]]; then
+              echo "::warning title=$NAME::Failed to extract versionCode."
+              return 0
+            fi
+
+            printf '%s\n' "$VERSION_CODE" > "versions/$NAME.txt"
 
             echo "$NAME versionCode: $VERSION_CODE"
           }
 
+          download_and_extract "cbt" \
+            "https://cbt.blackrussian.games/launcher.apk" &
+          PID_CBT=$!
+
           download_and_extract "cbt2" \
-            "https://cbt2.blackrussian.games/launcher.apk"
+            "https://cbt2.blackrussian.games/launcher.apk" &
+          PID_CBT2=$!
 
           download_and_extract "release" \
-            "https://dl.blackcdn.me/launcher.apk"
+            "https://dl.blackcdn.me/launcher.apk" &
+          PID_RELEASE=$!
+
+          FAILED=0
+
+          for PID in "$PID_CBT" "$PID_CBT2" "$PID_RELEASE"; do
+            wait "$PID" || FAILED=1
+          done
+
+          exit "$FAILED"
 
       - name: Commit version files
+        shell: bash
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add versions/
+          shopt -s nullglob
+          FILES=(versions/*.txt)
 
-          if ! git diff --cached --quiet; then
-            git commit -m "Update APK version codes"
-            git push
-          else
-            echo "Versions have not changed"
+          if ((${#FILES[@]} == 0)); then
+            echo "No version files available"
+            exit 0
           fi
+
+          git add -- "${FILES[@]}"
+
+          if git diff --cached --quiet; then
+            echo "Versions have not changed"
+            exit 0
+          fi
+
+          git commit -m "Update APK version codes"
+          git push
